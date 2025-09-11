@@ -1,3 +1,5 @@
-./.venv
-./uploads/
+.venv
+uploads
 .camera_server_config
+.config
+config.env

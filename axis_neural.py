@@ -28,11 +28,11 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # Configuración de base de datos
 DB_CONFIG = {
-    'host': 'localhost',
-    'database': 'camera_events',
-    'user': 'nextmez',
-    'password': 'raspberry',
-    'port': 5432
+    'host': os.environ.get('DB_HOST', 'localhost'),
+    'database': os.environ.get('DB_NAME', 'camera_events'),
+    'user': os.environ.get('DB_USER', 'nextmez'),
+    'password': os.environ.get('DB_PASSWORD', 'raspberry'),
+    'port': int(os.environ.get('DB_PORT', '5432'))
 }
 
 # Configuración del servidor remoto
@@ -218,10 +218,10 @@ class RemoteSync:
             'gps_long': float(event_data.get('gps_long') or 0.0),
             'speed': float(event_data.get('speed') or 0.0),
             'event_date': event_date_str,
-            'check_point_id': 3,  # Valor fijo como solicitado
+            'check_point_id': int(os.environ.get("ID", "3")),
             'vehicles': {
                 'plate': str(event_data.get('vehicle_plate', '')),
-                'lane_id': lane_id_int,  # Ahora es un entero
+                'lane_id': lane_id_int,
                 'make': str(event_data.get('vehicle_make', '')),
                 'model': str(event_data.get('vehicle_model', '')),
                 'class': str(event_data.get('vehicle_class', '')),
@@ -359,7 +359,7 @@ def parse_camera_data(data):
         'gps_long': gps_long,
         'speed': speed,
         'event_date': event_date,
-        'check_point_id': 3,  # Valor fijo como solicitado
+        'check_point_id': int(os.environ.get("ID", "3")),
         'vehicle_plate': infoplate.get('Plate', ''),
         'vehicle_lane_id': infoplate.get('LaneName', ''),
         'vehicle_make': infoplate.get('VehicleMake', 'UNKNOWN'),
@@ -388,14 +388,15 @@ def parse_camera_data(data):
 
 def sync_worker():
     """Worker thread para sincronización periódica cada minuto"""
-    logger.info("Worker de sincronización iniciado - ejecutándose cada 60 segundos")
+    push_frequency = int(os.environ.get("PUSH_FREQUENCY", "60"))
+    logger.info(f"Worker de sincronización iniciado - ejecutándose cada {push_frequency} segundos")
     while True:
         try:
             remote_sync.sync_pending_events()
-            time.sleep(60)  # Sincronizar cada 60 segundos (1 minuto)
+            time.sleep(push_frequency)
         except Exception as e:
             logger.error(f"Error en worker de sincronización: {e}")
-            time.sleep(60)
+            time.sleep(push_frequency)
 
 @app.route("/", methods=["GET"])
 def health():

@@ -10,7 +10,7 @@ import threading
 from datetime import datetime
 from psycopg2.extras import RealDictCursor
 
-# Configuración de logging
+# Configuración de logging más detallada
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - [CONFIG] - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -34,20 +34,31 @@ class ConfigSync:
             'port': int(os.environ.get('DB_PORT', '5432'))
         }
         
-        logger.info(f"ConfigSync iniciado - Checkpoint ID: {self.checkpoint_id}, Pull frequency: {self.pull_frequency}s")
+        logger.info(f"[INIT] ===== INICIO CONFIGURACIÓN SYNC =====")
+        logger.info(f"[INIT] Checkpoint ID: {self.checkpoint_id}")
+        logger.info(f"[INIT] Pull frequency inicial: {self.pull_frequency}s")
+        logger.info(f"[INIT] Servidor remoto: {self.remote_server}")
+        logger.info(f"[INIT] Variables de entorno actuales:")
+        logger.info(f"[INIT]   PULL_FREQUENCY: {os.environ.get('PULL_FREQUENCY', 'NO DEFINIDA')}")
+        logger.info(f"[INIT]   PUSH_FREQUENCY: {os.environ.get('PUSH_FREQUENCY', 'NO DEFINIDA')}")
+        logger.info(f"[INIT]   ALIVE_FREQUENCY: {os.environ.get('ALIVE_FREQUENCY', 'NO DEFINIDA')}")
+        logger.info(f"[INIT] ========================================")
     
     def get_db_connection(self):
         """Obtiene conexión a la base de datos"""
         try:
             return psycopg2.connect(**self.db_config)
         except Exception as e:
-            logger.error(f"Error conectando a BD: {e}")
+            logger.error(f"[DB] Error conectando a BD: {e}")
             return None
     
     def get_local_config(self):
         """Obtiene la configuración actual de la tabla local"""
+        logger.debug(f"[LOCAL] Leyendo configuración local para checkpoint {self.checkpoint_id}")
+        
         conn = self.get_db_connection()
         if not conn:
+            logger.error("[LOCAL] ERROR: No se pudo conectar a la base de datos para leer configuración local")
             return None
         
         try:
@@ -56,41 +67,73 @@ class ConfigSync:
             config = cur.fetchone()
             cur.close()
             conn.close()
-            return dict(config) if config else None
+            
+            if config:
+                config_dict = dict(config)
+                logger.info(f"[LOCAL] OK: Configuración local leída:")
+                logger.info(f"[LOCAL]   pull_frequency: {config_dict.get('pull_frequency', 'NULL')}")
+                logger.info(f"[LOCAL]   push_frequency: {config_dict.get('push_frequency', 'NULL')}")
+                logger.info(f"[LOCAL]   alive_frequency: {config_dict.get('alive_frequency', 'NULL')}")
+                logger.info(f"[LOCAL]   ip_server: {config_dict.get('ip_server', 'NULL')}")
+                logger.info(f"[LOCAL]   port_server: {config_dict.get('port_server', 'NULL')}")
+                return config_dict
+            else:
+                logger.warning(f"[LOCAL] WARN: No se encontró configuración local para checkpoint {self.checkpoint_id}")
+                return None
+                
         except Exception as e:
-            logger.error(f"Error leyendo configuración local: {e}")
+            logger.error(f"[LOCAL] ERROR: Error leyendo configuración local: {e}")
             return None
     
     def fetch_remote_config(self):
         """Consulta la configuración del servidor remoto"""
         url = f"{self.remote_server}/check-point/{self.checkpoint_id}"
         
+        logger.info(f"[REMOTE] Consultando servidor remoto: {url}")
+        
         try:
-            logger.debug(f"Consultando: {url}")
             response = self.session.get(url)
+            
+            logger.info(f"[REMOTE] Respuesta del servidor: HTTP {response.status_code}")
             
             if response.status_code == 200:
                 remote_config = response.json()
-                logger.debug(f"Configuración remota recibida: {remote_config.get('name', 'Sin nombre')}")
+                logger.info(f"[REMOTE] OK: Configuración remota recibida exitosamente:")
+                logger.info(f"[REMOTE]   Nombre: {remote_config.get('name', 'Sin nombre')}")
+                logger.info(f"[REMOTE]   pull_frequency: {remote_config.get('pull_frequency', 'NULL')}")
+                logger.info(f"[REMOTE]   push_frequency: {remote_config.get('push_frequency', 'NULL')}")
+                logger.info(f"[REMOTE]   alive_frequency: {remote_config.get('alive_frequency', 'NULL')}")
+                logger.info(f"[REMOTE]   ip_server: {remote_config.get('ip_server', 'NULL')}")
+                logger.info(f"[REMOTE]   port_server: {remote_config.get('port_server', 'NULL')}")
+                logger.info(f"[REMOTE]   state: {remote_config.get('state', 'NULL')}")
+                logger.info(f"[REMOTE]   speed_limit: {remote_config.get('speed_limit', 'NULL')}")
+                
+                # Log completo de la respuesta para depuración
+                logger.debug(f"[REMOTE] DEBUG: Configuración remota completa: {remote_config}")
+                
                 return remote_config
             elif response.status_code == 404:
-                logger.warning(f"Checkpoint {self.checkpoint_id} no encontrado en servidor remoto")
+                logger.warning(f"[REMOTE] WARN: Checkpoint {self.checkpoint_id} no encontrado en servidor remoto")
                 return None
             else:
-                logger.warning(f"Error del servidor remoto: {response.status_code} - {response.text}")
+                logger.warning(f"[REMOTE] WARN: Error del servidor remoto: {response.status_code}")
+                logger.warning(f"[REMOTE] WARN: Contenido de respuesta: {response.text[:200]}...")
                 return None
                 
         except requests.exceptions.RequestException as e:
-            logger.error(f"Error de conexión con servidor remoto: {e}")
+            logger.error(f"[REMOTE] ERROR: Error de conexión con servidor remoto: {e}")
             return None
         except Exception as e:
-            logger.error(f"Error inesperado consultando servidor remoto: {e}")
+            logger.error(f"[REMOTE] ERROR: Error inesperado consultando servidor remoto: {e}")
             return None
     
     def update_local_config(self, remote_config):
         """Actualiza la configuración local con datos del servidor remoto"""
+        logger.info(f"[UPDATE] Iniciando actualización de configuración local...")
+        
         conn = self.get_db_connection()
         if not conn:
+            logger.error("[UPDATE] ERROR: No se pudo conectar a la base de datos para actualizar")
             return False
         
         try:
@@ -116,7 +159,8 @@ class ConfigSync:
             WHERE id = %s;
             """
             
-            cur.execute(update_sql, (
+            # Preparar valores para la actualización
+            values = (
                 remote_config.get('speed_limit'),
                 remote_config.get('lat'),
                 remote_config.get('long'),
@@ -131,21 +175,37 @@ class ConfigSync:
                 remote_config.get('ip_server'),
                 remote_config.get('port_server'),
                 self.checkpoint_id
-            ))
+            )
+            
+            logger.info(f"[UPDATE] Valores a actualizar en BD:")
+            logger.info(f"[UPDATE]   pull_frequency: {remote_config.get('pull_frequency')}")
+            logger.info(f"[UPDATE]   push_frequency: {remote_config.get('push_frequency')}")
+            logger.info(f"[UPDATE]   alive_frequency: {remote_config.get('alive_frequency')}")
+            
+            cur.execute(update_sql, values)
             
             if cur.rowcount > 0:
                 conn.commit()
-                logger.info(f"Configuración local actualizada desde servidor remoto")
+                logger.info(f"[UPDATE] OK: Configuración local actualizada exitosamente ({cur.rowcount} filas)")
+                
+                # Verificar la actualización leyendo de nuevo
+                cur.execute("SELECT pull_frequency, push_frequency, alive_frequency FROM checkpoints WHERE id = %s;", (self.checkpoint_id,))
+                updated_values = cur.fetchone()
+                logger.info(f"[UPDATE] VERIFICACION: Post-actualización en BD:")
+                logger.info(f"[UPDATE]   pull_frequency: {updated_values[0] if updated_values else 'ERROR'}")
+                logger.info(f"[UPDATE]   push_frequency: {updated_values[1] if updated_values else 'ERROR'}")
+                logger.info(f"[UPDATE]   alive_frequency: {updated_values[2] if updated_values else 'ERROR'}")
                 
                 # Actualizar variables de entorno con nuevos valores
                 self.update_environment_vars(remote_config)
                 return True
             else:
-                logger.warning(f"No se actualizó ningún registro para checkpoint {self.checkpoint_id}")
+                logger.warning(f"[UPDATE] WARN: No se actualizó ningún registro para checkpoint {self.checkpoint_id}")
                 return False
                 
         except Exception as e:
-            logger.error(f"Error actualizando configuración local: {e}")
+            logger.error(f"[UPDATE] ERROR: Error actualizando configuración local: {e}")
+            conn.rollback()
             return False
         finally:
             cur.close()
@@ -153,28 +213,105 @@ class ConfigSync:
     
     def update_environment_vars(self, remote_config):
         """Actualiza variables de entorno con nuevos valores"""
+        logger.info(f"[ENV] Actualizando variables de entorno...")
+        
+        # Variables antes de la actualización
+        logger.info(f"[ENV] Variables ANTES de actualizar:")
+        logger.info(f"[ENV]   PULL_FREQUENCY: {os.environ.get('PULL_FREQUENCY', 'NO DEFINIDA')}")
+        logger.info(f"[ENV]   PUSH_FREQUENCY: {os.environ.get('PUSH_FREQUENCY', 'NO DEFINIDA')}")
+        logger.info(f"[ENV]   ALIVE_FREQUENCY: {os.environ.get('ALIVE_FREQUENCY', 'NO DEFINIDA')}")
+        logger.info(f"[ENV]   REMOTE_SERVER_URL: {os.environ.get('REMOTE_SERVER_URL', 'NO DEFINIDA')}")
+        
+        # Actualizar pull_frequency
         if remote_config.get('pull_frequency'):
             new_pull_freq = int(remote_config['pull_frequency'])
-            if new_pull_freq != self.pull_frequency:
+            old_pull_freq = self.pull_frequency
+            if new_pull_freq != old_pull_freq:
                 self.pull_frequency = new_pull_freq
                 os.environ['PULL_FREQUENCY'] = str(new_pull_freq)
-                logger.info(f"Pull frequency actualizado a {new_pull_freq} segundos")
+                logger.info(f"[ENV] CAMBIO: PULL_FREQUENCY actualizado: {old_pull_freq} -> {new_pull_freq} segundos")
+            else:
+                logger.info(f"[ENV] INFO: PULL_FREQUENCY sin cambios: {new_pull_freq} segundos")
+        else:
+            logger.warning(f"[ENV] WARN: pull_frequency no recibido del servidor remoto")
         
+        # Actualizar push_frequency
         if remote_config.get('push_frequency'):
-            os.environ['PUSH_FREQUENCY'] = str(remote_config['push_frequency'])
+            old_push_freq = os.environ.get('PUSH_FREQUENCY', 'NO DEFINIDA')
+            new_push_freq = str(remote_config['push_frequency'])
+            os.environ['PUSH_FREQUENCY'] = new_push_freq
+            logger.info(f"[ENV] CAMBIO: PUSH_FREQUENCY actualizado: {old_push_freq} -> {new_push_freq} segundos")
+        else:
+            logger.warning(f"[ENV] WARN: push_frequency no recibido del servidor remoto")
         
+        # Actualizar alive_frequency
         if remote_config.get('alive_frequency'):
-            os.environ['ALIVE_FREQUENCY'] = str(remote_config['alive_frequency'])
+            old_alive_freq = os.environ.get('ALIVE_FREQUENCY', 'NO DEFINIDA')
+            new_alive_freq = str(remote_config['alive_frequency'])
+            os.environ['ALIVE_FREQUENCY'] = new_alive_freq
+            logger.info(f"[ENV] CAMBIO: ALIVE_FREQUENCY actualizado: {old_alive_freq} -> {new_alive_freq} segundos")
+        else:
+            logger.warning(f"[ENV] WARN: alive_frequency no recibido del servidor remoto")
         
+        # Actualizar servidor remoto
         if remote_config.get('ip_server') and remote_config.get('port_server'):
+            old_url = self.remote_server
             new_url = f"http://{remote_config['ip_server']}:{remote_config['port_server']}"
-            os.environ['REMOTE_SERVER_URL'] = new_url
-            self.remote_server = new_url
-            logger.info(f"URL servidor remoto actualizada: {new_url}")
+            if new_url != old_url:
+                os.environ['REMOTE_SERVER_URL'] = new_url
+                self.remote_server = new_url
+                logger.info(f"[ENV] CAMBIO: REMOTE_SERVER_URL actualizado: {old_url} -> {new_url}")
+            else:
+                logger.info(f"[ENV] INFO: REMOTE_SERVER_URL sin cambios: {new_url}")
+        else:
+            logger.warning(f"[ENV] WARN: ip_server o port_server no recibidos del servidor remoto")
+        
+        # Variables después de la actualización
+        logger.info(f"[ENV] Variables DESPUÉS de actualizar:")
+        logger.info(f"[ENV]   PULL_FREQUENCY: {os.environ.get('PULL_FREQUENCY', 'NO DEFINIDA')}")
+        logger.info(f"[ENV]   PUSH_FREQUENCY: {os.environ.get('PUSH_FREQUENCY', 'NO DEFINIDA')}")
+        logger.info(f"[ENV]   ALIVE_FREQUENCY: {os.environ.get('ALIVE_FREQUENCY', 'NO DEFINIDA')}")
+        logger.info(f"[ENV]   REMOTE_SERVER_URL: {os.environ.get('REMOTE_SERVER_URL', 'NO DEFINIDA')}")
+        
+        # Escribir variables actualizadas al archivo de entorno del sistema
+        self.write_system_environment_file()
+    
+    def write_system_environment_file(self):
+        """Escribe las variables actualizadas al archivo de entorno del sistema"""
+        try:
+            env_file = "/etc/axis-neural/environment"
+            logger.info(f"[FILE] Actualizando archivo de entorno del sistema: {env_file}")
+            
+            # Leer archivo actual para preservar otras variables
+            current_vars = {}
+            if os.path.exists(env_file):
+                with open(env_file, 'r') as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and '=' in line and not line.startswith('#'):
+                            key, value = line.split('=', 1)
+                            current_vars[key] = value
+            
+            # Actualizar con nuevos valores
+            current_vars['PULL_FREQUENCY'] = os.environ.get('PULL_FREQUENCY', '60')
+            current_vars['PUSH_FREQUENCY'] = os.environ.get('PUSH_FREQUENCY', '60')
+            current_vars['ALIVE_FREQUENCY'] = os.environ.get('ALIVE_FREQUENCY', '60')
+            current_vars['REMOTE_SERVER_URL'] = os.environ.get('REMOTE_SERVER_URL', self.remote_server)
+            
+            # Escribir archivo actualizado
+            import subprocess
+            env_content = '\n'.join([f"{k}={v}" for k, v in current_vars.items()])
+            subprocess.run(['sudo', 'tee', env_file], input=env_content, text=True, capture_output=True)
+            
+            logger.info(f"[FILE] OK: Archivo de entorno del sistema actualizado")
+            
+        except Exception as e:
+            logger.error(f"[FILE] ERROR: Error actualizando archivo de entorno del sistema: {e}")
     
     def config_has_changed(self, local_config, remote_config):
         """Compara configuraciones para detectar cambios"""
         if not local_config or not remote_config:
+            logger.info(f"[COMPARE] Configuración faltante - local: {'SI' if local_config else 'NO'}, remota: {'SI' if remote_config else 'NO'}")
             return True
         
         # Campos importantes para comparar
@@ -185,70 +322,99 @@ class ConfigSync:
             'ip_server', 'port_server'
         ]
         
-        for field in important_fields:
-            if local_config.get(field) != remote_config.get(field):
-                logger.debug(f"Campo {field} cambió: {local_config.get(field)} -> {remote_config.get(field)}")
-                return True
+        logger.info(f"[COMPARE] Comparando configuraciones...")
+        changes_detected = False
         
-        return False
+        for field in important_fields:
+            local_val = local_config.get(field)
+            remote_val = remote_config.get(field)
+            
+            if local_val != remote_val:
+                logger.info(f"[COMPARE] CAMBIO en campo {field}: {local_val} -> {remote_val}")
+                changes_detected = True
+            else:
+                logger.debug(f"[COMPARE] INFO: Campo {field} sin cambios: {local_val}")
+        
+        if not changes_detected:
+            logger.info(f"[COMPARE] INFO: No se detectaron cambios en la configuración")
+        
+        return changes_detected
     
     def sync_config(self):
         """Realiza una sincronización de configuración"""
-        logger.debug("Iniciando sincronización de configuración...")
+        logger.info(f"[SYNC] ===== INICIANDO SINCRONIZACIÓN DE CONFIGURACIÓN =====")
+        logger.info(f"[SYNC] Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         
         # Obtener configuración actual
         local_config = self.get_local_config()
         if not local_config:
-            logger.error("No se pudo leer configuración local")
+            logger.error("[SYNC] ERROR: No se pudo leer configuración local")
             return False
         
         # Consultar servidor remoto
         remote_config = self.fetch_remote_config()
         if not remote_config:
-            logger.debug("No se pudo obtener configuración remota")
+            logger.warning("[SYNC] WARN: No se pudo obtener configuración remota")
             return False
         
         # Verificar si hay cambios
         if self.config_has_changed(local_config, remote_config):
-            logger.info("Configuración remota ha cambiado, actualizando...")
-            return self.update_local_config(remote_config)
+            logger.info("[SYNC] Configuración remota ha cambiado, iniciando actualización...")
+            success = self.update_local_config(remote_config)
+            if success:
+                logger.info("[SYNC] OK: Sincronización completada exitosamente")
+            else:
+                logger.error("[SYNC] ERROR: Error durante la sincronización")
+            return success
         else:
-            logger.debug("Configuración sin cambios")
+            logger.info("[SYNC] INFO: Configuración sin cambios")
             return True
     
     def start_sync_worker(self):
         """Inicia el worker de sincronización en hilo separado"""
         def worker():
-            logger.info(f"Worker de sincronización iniciado - ejecutándose cada {self.pull_frequency} segundos")
+            logger.info(f"[WORKER] Worker de sincronización iniciado - ejecutándose cada {self.pull_frequency} segundos")
             
             while self.running:
                 try:
+                    logger.info(f"[WORKER] Ejecutando sincronización automática...")
                     self.sync_config()
+                    
+                    # Usar la frecuencia actualizada
+                    current_pull_freq = int(os.environ.get('PULL_FREQUENCY', str(self.pull_frequency)))
+                    if current_pull_freq != self.pull_frequency:
+                        logger.info(f"[WORKER] CAMBIO: Frecuencia de sincronización actualizada: {self.pull_frequency} -> {current_pull_freq} segundos")
+                        self.pull_frequency = current_pull_freq
+                    
+                    logger.info(f"[WORKER] Esperando {self.pull_frequency} segundos hasta la próxima sincronización...")
                     time.sleep(self.pull_frequency)
+                    
                 except KeyboardInterrupt:
-                    logger.info("Sincronización detenida por usuario")
+                    logger.info("[WORKER] Sincronización detenida por usuario")
                     break
                 except Exception as e:
-                    logger.error(f"Error en worker de sincronización: {e}")
+                    logger.error(f"[WORKER] ERROR: Error en worker de sincronización: {e}")
+                    logger.info(f"[WORKER] Esperando {self.pull_frequency} segundos antes de reintentar...")
                     time.sleep(self.pull_frequency)
         
         sync_thread = threading.Thread(target=worker, daemon=True, name="ConfigSync")
         sync_thread.start()
-        logger.info("Worker de sincronización iniciado en hilo separado")
+        logger.info("[WORKER] Worker de sincronización iniciado en hilo separado")
         return sync_thread
     
     def stop(self):
         """Detiene la sincronización"""
         self.running = False
-        logger.info("Sincronización de configuración detenida")
+        logger.info("[WORKER] Sincronización de configuración detenida")
 
 def main():
     """Función principal para ejecutar como script independiente"""
-    logger.info("Iniciando sincronización de configuración...")
+    logger.info("[MAIN] Iniciando sincronización de configuración...")
     
     # Cargar configuración desde archivo si existe
     config_file = "config.env"
     if os.path.exists(config_file):
+        logger.info(f"[MAIN] Cargando configuración desde {config_file}")
         with open(config_file, 'r') as f:
             for line in f:
                 line = line.strip()
@@ -258,12 +424,14 @@ def main():
                     key, value = line.split('=', 1)
                     value = value.strip('"').strip("'").rstrip(',')
                     os.environ[key] = value
+                    logger.debug(f"[MAIN] Cargado: {key}={value}")
     
     # Iniciar sincronización
     config_sync = ConfigSync()
     
     try:
         # Realizar sincronización inicial
+        logger.info("[MAIN] Ejecutando sincronización inicial...")
         config_sync.sync_config()
         
         # Iniciar worker en bucle continuo
@@ -274,7 +442,7 @@ def main():
             time.sleep(1)
             
     except KeyboardInterrupt:
-        logger.info("Deteniendo sincronización...")
+        logger.info("[MAIN] Deteniendo sincronización...")
         config_sync.stop()
 
 if __name__ == "__main__":

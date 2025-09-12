@@ -34,8 +34,18 @@ REMOTE_SERVER_URL = os.environ.get("REMOTE_SERVER_URL", f"http://{os.environ.get
 REMOTE_API_ENDPOINT = "/event/sync"
 
 # Configuración de logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - [AXIS-NEURAL] - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+# Log inicial de configuración
+logger.info("===== INICIO AXIS NEURAL =====")
+logger.info(f"Base de datos: {DB_CONFIG['database']} en {DB_CONFIG['host']}:{DB_CONFIG['port']}")
+logger.info(f"Servidor remoto: {REMOTE_SERVER_URL}")
+logger.info(f"Variables de frecuencia iniciales:")
+logger.info(f"  PUSH_FREQUENCY: {os.environ.get('PUSH_FREQUENCY', 'NO DEFINIDA')}")
+logger.info(f"  PULL_FREQUENCY: {os.environ.get('PULL_FREQUENCY', 'NO DEFINIDA')}")
+logger.info(f"  ALIVE_FREQUENCY: {os.environ.get('ALIVE_FREQUENCY', 'NO DEFINIDA')}")
+logger.info("===============================")
 
 class DatabaseManager:
     def __init__(self, config):
@@ -138,7 +148,7 @@ class DatabaseManager:
             conn.commit()
             cur.close()
             conn.close()
-            logger.info(f"Estado actualizado para evento {event_id}: {state}")
+            logger.debug(f"Estado actualizado para evento {event_id}: {state}")
             return True
         except Exception as e:
             logger.error(f"Error actualizando estado: {e}")
@@ -378,20 +388,72 @@ def parse_camera_data(data):
     return event_data
 
 def sync_worker():
-    """Worker thread para sincronización periódica cada minuto"""
-    push_frequency = int(os.environ.get("PUSH_FREQUENCY", "60"))
-    logger.info(f"Worker de sincronización iniciado - ejecutándose cada {push_frequency} segundos")
+    """Worker thread para sincronización periódica"""
+    logger.info("Worker de sincronización iniciado")
+    
     while True:
         try:
             remote_sync.sync_pending_events()
+            
+            # Leer frecuencia desde base de datos o variables de entorno
+            push_frequency = get_current_push_frequency()
+            logger.debug(f"Próxima sincronización en {push_frequency} segundos")
             time.sleep(push_frequency)
+            
         except Exception as e:
             logger.error(f"Error en worker de sincronización: {e}")
-            time.sleep(push_frequency)
+            time.sleep(60)  # Valor por defecto en caso de error
+
+def get_current_push_frequency():
+    """Obtiene la frecuencia actual siempre desde BD con logging detallado"""
+    logger.debug("[FREQ] === OBTENIENDO PUSH_FREQUENCY ===")
+    
+    try:
+        # SIEMPRE leer desde BD en lugar de variables de entorno
+        logger.debug("[FREQ] Consultando base de datos directamente...")
+        
+        conn = db_manager.get_connection()
+        cur = conn.cursor()
+        checkpoint_id = int(os.environ.get("ID", "3"))
+        
+        logger.debug(f"[FREQ] Consultando BD para checkpoint_id: {checkpoint_id}")
+        
+        cur.execute("SELECT push_frequency, pull_frequency, alive_frequency FROM checkpoints WHERE id = %s;", (checkpoint_id,))
+        result = cur.fetchone()
+        cur.close()
+        conn.close()
+        
+        if result:
+            db_push_freq, db_pull_freq, db_alive_freq = result
+            logger.info(f"[FREQ] Frecuencias ACTUALES desde BD:")
+            logger.info(f"[FREQ]   push_frequency: {db_push_freq}")
+            logger.info(f"[FREQ]   pull_frequency: {db_pull_freq}")
+            logger.info(f"[FREQ]   alive_frequency: {db_alive_freq}")
+            
+            final_freq = db_push_freq if db_push_freq else 60
+            logger.info(f"[FREQ] Usando frecuencia desde BD: {final_freq}s")
+            return final_freq
+        else:
+            logger.warning(f"[FREQ] No se encontró configuración en BD para checkpoint {checkpoint_id}")
+            return 60
+        
+    except Exception as e:
+        logger.warning(f"[FREQ] Error leyendo push_frequency, usando valor por defecto (60s): {e}")
+        return 60
 
 @app.route("/", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "message": "receiver ready"}), 200
+    # Mostrar estado de variables de frecuencia en el health check
+    push_freq = get_current_push_frequency()
+    return jsonify({
+        "status": "ok", 
+        "message": "receiver ready",
+        "current_frequencies": {
+            "push_frequency": push_freq,
+            "pull_frequency": os.environ.get('PULL_FREQUENCY', 'NO DEFINIDA'),
+            "alive_frequency": os.environ.get('ALIVE_FREQUENCY', 'NO DEFINIDA')
+        }
+    }), 200
 
 @app.route("/", methods=["POST"])
 def receive():
@@ -441,6 +503,46 @@ def manual_sync():
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
+@app.route("/config-status", methods=["GET"])
+def config_status():
+    """Endpoint para verificar el estado actual de la configuración"""
+    try:
+        current_vars = {
+            "PUSH_FREQUENCY": os.environ.get('PUSH_FREQUENCY', 'NO DEFINIDA'),
+            "PULL_FREQUENCY": os.environ.get('PULL_FREQUENCY', 'NO DEFINIDA'),
+            "ALIVE_FREQUENCY": os.environ.get('ALIVE_FREQUENCY', 'NO DEFINIDA'),
+            "REMOTE_SERVER_URL": os.environ.get('REMOTE_SERVER_URL', 'NO DEFINIDA'),
+            "ID": os.environ.get('ID', 'NO DEFINIDA')
+        }
+        
+        # Leer también de la base de datos
+        conn = db_manager.get_connection()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        checkpoint_id = int(os.environ.get("ID", "3"))
+        cur.execute("SELECT push_frequency, pull_frequency, alive_frequency, ip_server, port_server FROM checkpoints WHERE id = %s;", (checkpoint_id,))
+        db_config = cur.fetchone()
+        cur.close()
+        conn.close()
+        
+        db_vars = {}
+        if db_config:
+            db_vars = {
+                "push_frequency": db_config.get('push_frequency'),
+                "pull_frequency": db_config.get('pull_frequency'),
+                "alive_frequency": db_config.get('alive_frequency'),
+                "ip_server": db_config.get('ip_server'),
+                "port_server": db_config.get('port_server')
+            }
+        
+        return jsonify({
+            "status": "ok",
+            "environment_variables": current_vars,
+            "database_config": db_vars,
+            "timestamp": datetime.now().isoformat()
+        }), 200
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
 @app.route("/stats", methods=["GET"])
 def stats():
     """Endpoint para estadísticas"""
@@ -481,10 +583,23 @@ if __name__ == "__main__":
     # Crear tablas al iniciar
     db_manager.create_tables()
     
+    # Mostrar configuración inicial detallada
+    logger.info("=== CONFIGURACIÓN INICIAL DETALLADA ===")
+    push_freq = get_current_push_frequency()
+    logger.info(f"Push frequency efectiva: {push_freq}s")
+    logger.info("=====================================")
+    
     # Iniciar worker de sincronización
     sync_thread = threading.Thread(target=sync_worker, daemon=True)
     sync_thread.start()
     
     port = int(os.environ.get("PORT", "8080"))
     logger.info(f"Iniciando servidor en puerto {port}")
+    logger.info("Endpoints disponibles:")
+    logger.info(f"  GET /             - Health check con frecuencias")
+    logger.info(f"  POST /            - Recibir datos de cámaras")
+    logger.info(f"  GET /config-status - Estado actual de configuración")
+    logger.info(f"  GET /stats        - Estadísticas de eventos")
+    logger.info(f"  POST /sync        - Sincronización manual")
+    
     app.run(host="0.0.0.0", port=port, debug=False, threaded=True)

@@ -584,22 +584,15 @@ setup_services() {
     
     log_info "Servicios configurados y habilitados"
     
-    # Preguntar si iniciar servicios ahora
-    read -p "¿Deseas iniciar los servicios ahora? (y/n): " -n 1 -r
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        log_info "Iniciando servicios..."
-        sudo systemctl start axis-neural.target
-        
-        # Verificar estado de los servicios
-        sleep 5
-        log_info "Estado de los servicios:"
-        sudo systemctl status axis-config-sync.service --no-pager -l
-        sudo systemctl status axis-neural.service --no-pager -l
-    else
-        log_info "Servicios no iniciados. Para iniciarlos más tarde:"
-        log_info "  sudo systemctl start axis-neural.target"
-    fi
+    sleep 2
+    log_info "Iniciando servicios..."
+    sudo systemctl start axis-neural.target
+    
+    # Verificar estado de los servicios
+    sleep 5
+    log_info "Estado de los servicios:"
+    sudo systemctl status axis-config-sync.service --no-pager -l
+    sudo systemctl status axis-neural.service --no-pager -l
 }
 
 # =============================
@@ -663,6 +656,7 @@ main() {
     log_info "Iniciando configuración completa del sistema de cámaras AXIS v8..."
     
     check_sudo
+    ! sudo systemctl stop wg-quick@wg0
     check_network
     check_architecture
     check_required_files
@@ -691,7 +685,7 @@ main() {
     log_info "Servidor remoto: $IP_SERVER:$PORT_SERVER"
     log_info "Puerto local: $PORT"
     log_info "Archivo axis neural detectado: $AXIS_NEURAL_FILE"
-    
+    ! sudo systemctl start wg-quick@wg0
     # Mostrar información del sistema
     log_info "Información del sistema:"
     echo "  - Memoria libre: $(free -h | awk 'NR==2{printf "%.1f/%.1fGB (%.2f%%)", $3/1024/1024, $2/1024/1024, $3*100/$2}')"

@@ -24,17 +24,24 @@ FILE_MONITOR_PID=""
 declare -a MONITORED_FILES=(
     "$AXIS_DIR/config.env"
     "$AXIS_DIR/axis_neural.py"
+    "$AXIS_DIR/axis_neural_v2.py"
     "$AXIS_DIR/config_sync.py"
     "$AXIS_DIR/init_system.py"
     "/etc/axis-neural/environment"
 )
 
-# Función de logging corregida
+# Función de logging optimizada (SIN sudo repetitivo)
 log_message() {
     local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
     local message="[$timestamp] $1"
-    echo "$message" | sudo tee -a "$LOG_FILE" > /dev/null
-    echo "$message"
+    
+    # Escribir al archivo de log directamente (el servicio ya corre como root)
+    echo "$message" >> "$LOG_FILE"
+    
+    # Mostrar en pantalla solo si no estamos en servicio
+    if [ -t 1 ]; then
+        echo "$message"
+    fi
 }
 
 # Función para verificar si el setup ya se ejecutó
@@ -208,10 +215,8 @@ setup_file_monitor() {
     
     # Verificar que inotify-tools esté instalado
     if ! command -v inotifywait &> /dev/null; then
-        ! sudo systemctl stop wg-quick@wg0
         log_message "[FILE-MONITOR] Instalando inotify-tools..."
         apt-get update && apt-get install -y inotify-tools
-        ! sudo systemctl start wg-quick@wg0
     fi
     
     # Crear lista de archivos existentes para monitorear
@@ -238,7 +243,7 @@ setup_file_monitor() {
     return 0
 }
 
-# Función daemon para monitorear archivos con inotify
+# Función daemon para monitorear archivos con inotify (MEJORADA)
 monitor_files_daemon() {
     local files=("$@")
     log_message "[FILE-MONITOR] Daemon iniciado - monitoreando ${#files[@]} archivos"
@@ -250,10 +255,15 @@ monitor_files_daemon() {
         
         if [ $? -eq 0 ] && [ -n "$changed_file" ]; then
             log_message "[FILE-MONITOR] CAMBIO DETECTADO: $changed_file"
-            log_message "[FILE-MONITOR] Iniciando reinicio de servicios..."
             
-            # Llamar función de reinicio
-            handle_file_changes
+            # Manejar diferentes tipos de archivos
+            if [[ "$changed_file" == *"config.env" ]]; then
+                log_message "[FILE-MONITOR] Cambio en config.env detectado - reinicio completo necesario"
+                handle_config_env_changes "$changed_file"
+            else
+                log_message "[FILE-MONITOR] Cambio en archivo de código - reinicio de servicios"
+                handle_file_changes
+            fi
             
             # Esperar un poco para evitar reinicios múltiples por cambios consecutivos
             sleep 10
@@ -262,6 +272,133 @@ monitor_files_daemon() {
             sleep 5
         fi
     done
+}
+
+# Función específica para manejar cambios en config.env
+handle_config_env_changes() {
+    local config_file="$1"
+    log_message "[CONFIG-RESTART] Cambios en config.env detectados, reinicio completo necesario"
+    
+    # 1. Detener todos los servicios AXIS
+    log_message "[CONFIG-RESTART] Deteniendo todos los servicios AXIS..."
+    systemctl stop axis-neural.target
+    sleep 5
+    
+    # 2. Recargar configuración desde config.env
+    log_message "[CONFIG-RESTART] Recargando configuración desde $config_file..."
+    if [ -f "$config_file" ]; then
+        source "$config_file"
+        log_message "[CONFIG-RESTART] Nueva configuración cargada:"
+        log_message "[CONFIG-RESTART]   ID: $ID"
+        log_message "[CONFIG-RESTART]   SERVIDOR: $IP_SERVER:$PORT_SERVER"
+        log_message "[CONFIG-RESTART]   PUERTO: $PORT"
+        log_message "[CONFIG-RESTART]   FRECUENCIAS: PULL=$PULL_FREQUENCY, PUSH=$PUSH_FREQUENCY, ALIVE=$ALIVE_FREQUENCY"
+        
+        # 3. Actualizar archivo de entorno del sistema
+        update_system_environment_file
+        
+    else
+        log_message "[CONFIG-RESTART] ERROR: No se puede leer $config_file"
+        return 1
+    fi
+    
+    # 4. Recargar systemd por si hay cambios en configuración
+    systemctl daemon-reload
+    
+    # 5. Reiniciar servicios con nueva configuración
+    log_message "[CONFIG-RESTART] Iniciando servicios con nueva configuración..."
+    systemctl start axis-neural.target
+    
+    # 6. Esperar a que se inicien correctamente
+    sleep 20
+    
+    # 7. Verificar que todo funciona
+    if check_service "axis-neural.target" && check_database && check_local_endpoint; then
+        log_message "[CONFIG-RESTART] OK: Servicios reiniciados exitosamente con nueva configuración"
+        
+        # 8. Mostrar estado actualizado
+        show_updated_config_status
+        return 0
+    else
+        log_message "[CONFIG-RESTART] ERROR: Servicios no funcionan correctamente con nueva configuración"
+        return 1
+    fi
+}
+
+# Función para actualizar el archivo de entorno del sistema
+update_system_environment_file() {
+    log_message "[CONFIG-RESTART] Actualizando /etc/axis-neural/environment..."
+    
+    local env_file="/etc/axis-neural/environment"
+    
+    # Crear backup
+    if [ -f "$env_file" ]; then
+        cp "$env_file" "${env_file}.backup"
+    fi
+    
+    # Crear archivo actualizado
+    cat > "$env_file" << EOF
+# Variables de entorno para el sistema de cámaras AXIS
+# Actualizado automáticamente: $(date)
+ID=$ID
+SPEED_LIMIT=$SPEED_LIMIT
+TYPICAL_PRESENTATION_INTERVAL=$TYPICAL_PRESENTATION_INTERVAL
+MINIMAL_PRESENTATION_INTERVAL=$MINIMAL_PRESENTATION_INTERVAL
+PULL_FREQUENCY=$PULL_FREQUENCY
+PUSH_FREQUENCY=$PUSH_FREQUENCY
+ALIVE_FREQUENCY=$ALIVE_FREQUENCY
+IP_SERVER=$IP_SERVER
+PORT_SERVER=$PORT_SERVER
+PORT=$PORT
+
+DB_HOST=$DB_HOST
+DB_NAME=$DB_NAME
+DB_USER=$DB_USER
+DB_PASSWORD=$DB_PASSWORD
+DB_PORT=$DB_PORT
+
+REMOTE_SERVER_URL=http://$IP_SERVER:$PORT_SERVER
+EOF
+    
+    log_message "[CONFIG-RESTART] Archivo de entorno actualizado"
+}
+
+# Función para mostrar estado de configuración actualizada
+show_updated_config_status() {
+    log_message "[CONFIG-RESTART] ===== ESTADO DE NUEVA CONFIGURACIÓN ====="
+    
+    # Mostrar variables clave
+    if [ -f "/etc/axis-neural/environment" ]; then
+        source /etc/axis-neural/environment
+        log_message "[CONFIG-RESTART] Variables de entorno:"
+        log_message "[CONFIG-RESTART]   ID: $ID"
+        log_message "[CONFIG-RESTART]   SERVIDOR: $IP_SERVER:$PORT_SERVER"
+        log_message "[CONFIG-RESTART]   PUERTO LOCAL: $PORT"
+        log_message "[CONFIG-RESTART]   PULL_FREQUENCY: $PULL_FREQUENCY"
+        log_message "[CONFIG-RESTART]   PUSH_FREQUENCY: $PUSH_FREQUENCY"
+        log_message "[CONFIG-RESTART]   ALIVE_FREQUENCY: $ALIVE_FREQUENCY"
+    fi
+    
+    # Verificar servicios
+    local services=("axis-neural.target" "axis-config-sync.service" "axis-neural.service" "axis-heartbeat.service")
+    log_message "[CONFIG-RESTART] Estado de servicios:"
+    for service in "${services[@]}"; do
+        if check_service "$service"; then
+            log_message "[CONFIG-RESTART]   $service: ACTIVO"
+        else
+            log_message "[CONFIG-RESTART]   $service: INACTIVO"
+        fi
+    done
+    
+    # Verificar endpoints
+    local port=${PORT:-8080}
+    if curl -s -f "http://localhost:$port/" >/dev/null 2>&1; then
+        log_message "[CONFIG-RESTART]   Endpoint local: OK"
+    else
+        log_message "[CONFIG-RESTART]   Endpoint local: ERROR"
+    fi
+    
+    log_message "[CONFIG-RESTART] =============================================="
 }
 
 # Función para monitorear servicios permanentemente

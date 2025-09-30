@@ -51,9 +51,125 @@ class ConfigSync:
         except Exception as e:
             logger.error(f"[DB] Error conectando a BD: {e}")
             return None
+
+    def update_local_devices(self, devices_data, cursor):
+        """Actualiza la tabla de devices con datos del servidor remoto"""
+        logger.info(f"[DEVICES] Procesando {len(devices_data)} dispositivos desde servidor remoto...")
+        
+        for device in devices_data:
+            try:
+                device_id = device.get('id')
+                logger.info(f"[DEVICES] Procesando device ID: {device_id} - {device.get('name', 'Sin nombre')}")
+                
+                # Verificar si el device ya existe
+                cursor.execute("SELECT id FROM devices WHERE id = %s;", (device_id,))
+                exists = cursor.fetchone()
+                
+                # Preparar datos del device
+                device_data = {
+                    'id': device.get('id'),
+                    'name': device.get('name'),
+                    'lat': device.get('lat'),
+                    'long': device.get('long'),
+                    'serial': device.get('serial'),
+                    'marca': device.get('marca'),
+                    'referencia': device.get('referencia'),
+                    'ip': device.get('ip'),
+                    'access_url': device.get('access_url'),
+                    'uss': device.get('uss'),
+                    'pss': device.get('pss'),
+                    'device_type': device.get('device_type'),
+                    'state': device.get('state', 'inactive'),
+                    'state_data': device.get('state_datail', '{}')  # Mapeo state_datail -> state_data
+                }
+                
+                if exists:
+                    # Actualizar device existente
+                    update_device_sql = """
+                    UPDATE devices SET
+                        name = %s,
+                        lat = %s,
+                        long = %s,
+                        serial = %s,
+                        marca = %s,
+                        referencia = %s,
+                        ip = %s,
+                        access_url = %s,
+                        uss = %s,
+                        pss = %s,
+                        device_type = %s,
+                        state = %s,
+                        state_data = %s,
+                        "updatedAt" = CURRENT_TIMESTAMP
+                    WHERE id = %s;
+                    """
+                    
+                    cursor.execute(update_device_sql, (
+                        device_data['name'],
+                        device_data['lat'],
+                        device_data['long'],
+                        device_data['serial'],
+                        device_data['marca'],
+                        device_data['referencia'],
+                        device_data['ip'],
+                        device_data['access_url'],
+                        device_data['uss'],
+                        device_data['pss'],
+                        device_data['device_type'],
+                        device_data['state'],
+                        device_data['state_data'],
+                        device_id
+                    ))
+                    
+                    logger.info(f"[DEVICES] Device {device_id} actualizado: {device_data['name']}")
+                    
+                else:
+                    # Insertar nuevo device
+                    insert_device_sql = """
+                    INSERT INTO devices (
+                        id, name, lat, long, serial, marca, referencia, 
+                        ip, access_url, uss, pss, device_type, state, state_data,
+                        "createdAt", "updatedAt"
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    );
+                    """
+                    
+                    cursor.execute(insert_device_sql, (
+                        device_data['id'],
+                        device_data['name'],
+                        device_data['lat'],
+                        device_data['long'],
+                        device_data['serial'],
+                        device_data['marca'],
+                        device_data['referencia'],
+                        device_data['ip'],
+                        device_data['access_url'],
+                        device_data['uss'],
+                        device_data['pss'],
+                        device_data['device_type'],
+                        device_data['state'],
+                        device_data['state_data']
+                    ))
+                    
+                    logger.info(f"[DEVICES] Device {device_id} creado: {device_data['name']}")
+                
+                # Log de detalles del device
+                logger.info(f"[DEVICES]   IP: {device_data['ip']}")
+                logger.info(f"[DEVICES]   Tipo: {device_data['device_type']}")
+                logger.info(f"[DEVICES]   Estado: {device_data['state']}")
+                logger.info(f"[DEVICES]   Ubicación: {device_data['lat']}, {device_data['long']}")
+                
+            except Exception as e:
+                logger.error(f"[DEVICES] ERROR procesando device {device.get('id', 'UNKNOWN')}: {e}")
+                # Continuar con el siguiente device en caso de error
+                continue
+        
+        logger.info(f"[DEVICES] Procesamiento de dispositivos completado")
     
     def get_local_config(self):
-        """Obtiene la configuración actual de la tabla local"""
+        """Obtiene la configuración actual de la tabla local, la crea desde remoto si no existe"""
         logger.debug(f"[LOCAL] Leyendo configuración local para checkpoint {self.checkpoint_id}")
         
         conn = self.get_db_connection()
@@ -79,11 +195,103 @@ class ConfigSync:
                 return config_dict
             else:
                 logger.warning(f"[LOCAL] WARN: No se encontró configuración local para checkpoint {self.checkpoint_id}")
-                return None
+                logger.info(f"[LOCAL] Intentando crear desde servidor remoto...")
+                
+                # Intentar crear desde servidor remoto
+                return self.create_from_remote()
                 
         except Exception as e:
             logger.error(f"[LOCAL] ERROR: Error leyendo configuración local: {e}")
             return None
+    
+    def create_from_remote(self):
+        """Crea configuración local desde servidor remoto si no existe"""
+        logger.info(f"[CREATE] Creando checkpoint {self.checkpoint_id} desde servidor remoto...")
+        
+        # Obtener configuración remota
+        remote_config = self.fetch_remote_config()
+        if not remote_config:
+            logger.error("[CREATE] ERROR: No se pudo obtener configuración del servidor remoto")
+            return None
+        
+        # Crear registro en base de datos local
+        conn = self.get_db_connection()
+        if not conn:
+            logger.error("[CREATE] ERROR: No se pudo conectar a la base de datos")
+            return None
+        
+        try:
+            cur = conn.cursor()
+            
+            # Insertar nuevo checkpoint
+            insert_sql = """
+            INSERT INTO checkpoints (
+                id, speed_limit, lat, long, name, state, check_point_type,
+                typical_presentation_interval, minimal_presentation_interval,
+                pull_frequency, push_frequency, alive_frequency,
+                ip_server, port_server, "createdAt", "updatedAt"
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW()
+            );
+            """
+            
+            cur.execute(insert_sql, (
+                self.checkpoint_id,
+                remote_config.get('speed_limit'),
+                remote_config.get('lat'),
+                remote_config.get('long'),
+                remote_config.get('name'),
+                remote_config.get('state'),
+                remote_config.get('check_point_type'),
+                remote_config.get('typical_presentation_interval'),
+                remote_config.get('minimal_presentation_interval'),
+                remote_config.get('pull_frequency'),
+                remote_config.get('push_frequency'),
+                remote_config.get('alive_frequency'),
+                remote_config.get('ip_server'),
+                remote_config.get('port_server')
+            ))
+            
+            conn.commit()
+            logger.info(f"[CREATE] OK: Checkpoint {self.checkpoint_id} creado desde servidor remoto")
+            
+            # Procesar devices si existen en la respuesta
+            if remote_config.get('devices'):
+                logger.info(f"[CREATE] Procesando devices para nuevo checkpoint...")
+                self.update_local_devices(remote_config['devices'], cur)
+                conn.commit()  # Commit adicional para los devices
+            
+            # Obtener el registro recién creado
+            cur.execute("SELECT * FROM checkpoints WHERE id = %s;", (self.checkpoint_id,))
+            new_config = cur.fetchone()
+            
+            if new_config:
+                # Actualizar variables de entorno con nueva configuración
+                self.update_environment_vars(remote_config)
+                logger.info(f"[CREATE] Variables de entorno actualizadas")
+                
+                # Convertir a dict para retornar
+                columns = [desc[0] for desc in cur.description]
+                config_dict = dict(zip(columns, new_config))
+                cur.close()
+                conn.close()
+                return config_dict
+            else:
+                logger.error(f"[CREATE] ERROR: No se pudo leer configuración recién creada")
+                cur.close()
+                conn.close()
+                return None
+                
+        except Exception as e:
+            logger.error(f"[CREATE] ERROR: Error creando checkpoint: {e}")
+            if conn:
+                conn.rollback()
+            return None
+        finally:
+            if 'cur' in locals():
+                cur.close()
+            if 'conn' in locals():
+                conn.close()
     
     def fetch_remote_config(self):
         """Consulta la configuración del servidor remoto"""
@@ -345,16 +553,20 @@ class ConfigSync:
         logger.info(f"[SYNC] ===== INICIANDO SINCRONIZACIÓN DE CONFIGURACIÓN =====")
         logger.info(f"[SYNC] Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         
-        # Obtener configuración actual
+        # Obtener configuración actual (puede crearla desde remoto si no existe)
         local_config = self.get_local_config()
         if not local_config:
-            logger.error("[SYNC] ERROR: No se pudo leer configuración local")
+            logger.error("[SYNC] ERROR: No se pudo obtener configuración local ni crearla desde remoto")
             return False
         
         # Consultar servidor remoto
         remote_config = self.fetch_remote_config()
         if not remote_config:
             logger.warning("[SYNC] WARN: No se pudo obtener configuración remota")
+            # Si acabamos de crear local_config desde remoto, eso es suficiente
+            if local_config:
+                logger.info("[SYNC] INFO: Usando configuración local recién creada desde remoto")
+                return True
             return False
         
         # Verificar si hay cambios
@@ -368,7 +580,21 @@ class ConfigSync:
             return success
         else:
             logger.info("[SYNC] INFO: Configuración sin cambios")
+            
+            # AGREGAR ESTA PARTE: Procesar devices aunque no haya cambios en config
+            if remote_config.get('devices'):
+                logger.info("[SYNC] Procesando devices aunque no haya cambios en configuración...")
+                conn = self.get_db_connection()
+                if conn:
+                    cur = conn.cursor()
+                    self.update_local_devices(remote_config['devices'], cur)
+                    conn.commit()
+                    cur.close()
+                    conn.close()
+                    logger.info("[SYNC] Devices procesados exitosamente")
+            
             return True
+    
     
     def start_sync_worker(self):
         """Inicia el worker de sincronización en hilo separado"""

@@ -346,9 +346,9 @@ setup_gps_permissions() {
     fi
     
     # Verificar si el dispositivo GPS está conectado
-    GPS_DEVICE="/dev/ttyACM0"
-    if [ -e "$GPS_DEVICE" ]; then
-        log_info "Dispositivo GPS detectado en $GPS_DEVICE"
+    GPS_DEVICES=$(ls /dev/ttyACM* 2>/dev/null | head -1)
+    if [ -n "$GPS_DEVICES" ]; then
+        GPS_DEVICE="$GPS_DEVICES"
         
         # Configurar permisos del dispositivo
         sudo chmod 666 "$GPS_DEVICE"

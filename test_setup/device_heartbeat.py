@@ -35,15 +35,12 @@ DEVICE_LOG_ENDPOINT = "/device-log"
 # ID del dispositivo desde configuración
 DEVICE_ID = int(os.environ.get('ID', '3'))
 
-gps_reader = GPSReader('/dev/ttyACM0', 9600)
 
 class HeartbeatProcessor:
     def __init__(self):
         self.db_config = DB_CONFIG
         self.session = requests.Session()
         self.session.timeout = 15
-        global gps_reader
-        gps_reader.start_reading()
     
     def get_db_connection(self):
         """Obtiene conexión a la base de datos"""
@@ -51,30 +48,92 @@ class HeartbeatProcessor:
 
     def get_current_gps_coordinates(self):
         """Obtiene coordenadas GPS actuales"""
-        gps_data = gps_reader.get_latest_data()
-        return {
-            'gps_lat': gps_data.get('lat'),
-            'gps_long': gps_data.get('lon'),
-            'gps_status': gps_data.get('status'),
-            'gps_satellites': gps_data.get('satellites', 0),
-            'gps_quality': gps_data.get('quality', 0)
-        }
+        try:
+            conn = self.get_db_connection()
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            
+            # Buscar último log con datos GPS válidos (últimos 5 minutos)
+            cur.execute("""
+                SELECT additional_data 
+                FROM logs 
+                WHERE device_id = %s 
+                AND additional_data::text LIKE '%%gps_lat%%'
+                AND "createdAt" > NOW() - INTERVAL '5 minutes'
+                ORDER BY "createdAt" DESC 
+                LIMIT 1
+            """, (DEVICE_ID,))
+            
+            result = cur.fetchone()
+            cur.close()
+            conn.close()
+            
+            if result and result['additional_data']:
+                gps_data = result['additional_data']
+                return {
+                    'gps_lat': gps_data.get('gps_lat'),
+                    'gps_long': gps_data.get('gps_long'),
+                    'gps_status': gps_data.get('gps_status', 'unknown'),
+                    'gps_satellites': gps_data.get('gps_satellites', 0),
+                    'gps_quality': gps_data.get('gps_quality', 0)
+                }
+            else:
+                logger.warning("No se encontraron datos GPS recientes en logs")
+                return {
+                    'gps_lat': None,
+                    'gps_long': None,
+                    'gps_status': 'no_data',
+                    'gps_satellites': 0,
+                    'gps_quality': 0
+                }
+                
+        except Exception as e:
+            logger.error(f"Error obteniendo coordenadas GPS desde logs: {e}")
+            return {
+                'gps_lat': None,
+                'gps_long': None,
+                'gps_status': 'error',
+                'gps_satellites': 0,
+                'gps_quality': 0
+            }
 
     def process_gps_status(self):
         """Procesa estado del GPS para logs"""
         try:
-            gps_status = gps_reader.get_status()
+            # Obtener coordenadas desde logs (axis_neural las escribe)
+            gps_coords = self.get_current_gps_coordinates()
             
-            # Agregar remote_state a los datos adicionales
-            gps_data_with_remote = gps_status['gps_data'].copy()
-            gps_data_with_remote['remote_state'] = gps_status.get('remote_state', 'active')
-            gps_data_with_remote['log_type'] = 'gps_status'
+            # Determinar estado basado en datos disponibles
+            gps_status = gps_coords.get('gps_status', 'unknown')
+            satellites = gps_coords.get('gps_satellites', 0)
             
-            # Insertar en logs locales con estado válido
+            if gps_status == 'active' and gps_coords.get('gps_lat') and gps_coords.get('gps_long'):
+                local_state = 'info'
+                remote_state = 'active'
+                message = f"GPS activo - {satellites} satélites - Coords disponibles"
+            elif gps_status == 'no_data':
+                local_state = 'warning'
+                remote_state = 'alert'
+                message = "GPS: No hay datos recientes disponibles"
+            else:
+                local_state = 'error'
+                remote_state = 'error'
+                message = f"GPS: Estado {gps_status}"
+            
+            # Agregar datos GPS
+            gps_data_with_remote = {
+                'gps_lat': gps_coords.get('gps_lat'),
+                'gps_long': gps_coords.get('gps_long'),
+                'gps_status': gps_status,
+                'gps_satellites': satellites,
+                'remote_state': remote_state,
+                'log_type': 'gps_status'
+            }
+            
+            # Insertar en logs locales
             log_id = self.insert_log_entry(
                 DEVICE_ID, 
-                gps_status['state'],  # Usar estado local válido (info/warning/error)
-                gps_status['message'], 
+                local_state,
+                message, 
                 gps_data_with_remote
             )
             

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import glob
+import os
 import serial
 import time
 import threading
@@ -9,9 +11,62 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
+def detect_gps_port():
+    """Detecta automáticamente el puerto GPS disponible"""
+    # Buscar puertos ACM (GPS USB típicos)
+    acm_ports = glob.glob('/dev/ttyACM*')
+    
+    # Buscar puertos USB (alternativa)
+    usb_ports = glob.glob('/dev/ttyUSB*')
+    
+    # Combinar y ordenar
+    all_ports = sorted(acm_ports) + sorted(usb_ports)
+    
+    if not all_ports:
+        logger.warning("No se encontraron puertos GPS (ttyACM* o ttyUSB*)")
+        return None
+    
+    # Probar cada puerto para ver si responde con datos NMEA
+    for port in all_ports:
+        try:
+            logger.info(f"Probando puerto GPS: {port}")
+            test_serial = serial.Serial(port, 9600, timeout=2)
+            
+            # Leer algunas líneas para verificar datos NMEA
+            for _ in range(5):
+                line = test_serial.readline().decode('ascii', errors='ignore').strip()
+                if line.startswith('$GP') or line.startswith('$GN'):
+                    test_serial.close()
+                    logger.info(f"GPS detectado en: {port}")
+                    return port
+            
+            test_serial.close()
+            logger.debug(f"Puerto {port} no tiene datos NMEA válidos")
+            
+        except (serial.SerialException, PermissionError) as e:
+            logger.debug(f"Puerto {port} no disponible: {e}")
+            continue
+        except Exception as e:
+            logger.debug(f"Error probando puerto {port}: {e}")
+            continue
+    
+    logger.warning("No se encontró GPS con datos NMEA válidos")
+    return None
+
 class GPSReader:
-    def __init__(self, port='/dev/ttyACM0', baudrate=9600):
-        self.port = port
+    def __init__(self, port=None, baudrate=9600):
+
+        if port is None:
+            detected_port = detect_gps_port()
+            if detected_port:
+                self.port = detected_port
+                logger.info(f"GPS autodetectado en: {self.port}")
+            else:
+                self.port = '/dev/ttyACM0'  # Fallback
+                logger.warning(f"GPS no detectado, usando puerto por defecto: {self.port}")
+        else:
+            self.port = port
+
         self.baudrate = baudrate
         self.serial_conn = None
         self.running = False
@@ -140,10 +195,19 @@ class GPSReader:
         while self.running:
             try:
                 if not self.serial_conn or not self.serial_conn.is_open:
+                    # Reintentar detección de puerto si hay muchos errores
+                    if consecutive_errors >= 5:
+                        logger.info("Reintentando detección automática de puerto GPS...")
+                        new_port = detect_gps_port()
+                        if new_port and new_port != self.port:
+                            logger.info(f"GPS detectado en nuevo puerto: {new_port}")
+                            self.port = new_port
+                            consecutive_errors = 0
+                    
                     if not self.connect():
                         time.sleep(5)
                         continue
-                
+
                 line = self.serial_conn.readline().decode('ascii', errors='ignore')
                 if line:
                     self.parse_nmea_sentence(line)

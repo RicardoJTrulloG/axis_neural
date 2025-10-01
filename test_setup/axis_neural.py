@@ -24,7 +24,7 @@ import signal
 # Configuración de logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - [AXIS-NEURAL] - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
-gps_reader = GPSReader('/dev/ttyACM0', 9600)
+gps_reader = GPSReader(port=None, baudrate=9600)
 
 app = Flask(__name__)
 CORS(app)
@@ -126,7 +126,7 @@ class DatabaseManager:
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING id;
         """
-        
+
         try:
             conn = self.get_connection()
             cur = conn.cursor()
@@ -147,6 +147,7 @@ class DatabaseManager:
                 json.dumps(event_data.get('additional_data')),
                 'pending'
             ))
+
             event_id = cur.fetchone()[0]
             conn.commit()
             cur.close()
@@ -374,7 +375,7 @@ def parse_camera_data(data):
         'lat': None,  # Coordenadas fijas de la cámara (configurar según ubicación)
         'long': None,
         'gps_lat': gps_coords.get('lat'),
-        'gps_long': gps_coords.get('long'),
+        'gps_long': gps_coords.get('lon'),
         'speed': speed,
         'event_date': event_date,
         'check_point_id': int(os.environ.get("ID", "3")),
@@ -437,7 +438,7 @@ def get_current_push_frequency():
     logger.debug("[FREQ] === OBTENIENDO PUSH_FREQUENCY ===")
     
     try:
-        # SIEMPRE leer desde BD en lugar de variables de entorno
+        # leer desde BD en lugar de variables de entorno
         logger.debug("[FREQ] Consultando base de datos directamente...")
         
         conn = db_manager.get_connection()
@@ -705,6 +706,42 @@ def receive():
             
             if event_id:
                 logger.info(f"Evento insertado con ID: {event_id} - Placa: {event_data.get('vehicle_plate', 'N/A')}")
+
+                if event_data.get('gps_lat') and event_data.get('gps_long'):
+                    try:
+                        conn = db_manager.get_connection()
+                        cur = conn.cursor()
+
+                        gps_info = event_data.get('additional_data', {}).get('gps_info', {})
+                        
+                        gps_log_data = {
+                            'gps_lat': event_data.get('gps_lat'),
+                            'gps_long': event_data.get('gps_long'),
+                            'gps_status': gps_info.get('status', 'unknown'),
+                            'gps_satellites': gps_info.get('satellites', 0),
+                            'gps_quality': gps_info.get('quality', 0),
+                            'log_type': 'gps_update',
+                            'event_id': event_id
+                        }
+                        
+                        cur.execute("""
+                            INSERT INTO logs (device_id, state, message, additional_data, "createdAt", "updatedAt")
+                            VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                        """, (
+                            int(os.environ.get("ID", "3")),
+                            'info',
+                            f'GPS actualizado desde evento {event_id}',
+                            json.dumps(gps_log_data, default=str)
+                        ))
+                        
+                        conn.commit()
+                        cur.close()
+                        conn.close()
+                        
+                        logger.debug(f"Coordenadas GPS guardadas en logs para heartbeat")
+                    
+                    except Exception as e:
+                        logger.warning(f"Error guardando GPS en logs: {e}")
             
         except Exception as e:
             logger.error(f"Error procesando datos de cámara: {e}")
